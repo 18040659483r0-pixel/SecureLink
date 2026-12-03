@@ -1,0 +1,274 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml.Linq;
+using SecureLink;
+
+var pass = 0;
+var fail = 0;
+void Check(string name, bool ok)
+{
+    if (ok) { pass++; Console.WriteLine("[PASS] " + name); }
+    else { fail++; Console.WriteLine("[FAIL] " + name); }
+}
+
+var work = Path.Combine(Path.GetTempPath(), "sl-selftest-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(work);
+
+// 起一个本机 TCP 端点，两端各持一条 PlaintextLink
+async Task<(PlaintextLink server, PlaintextLink client, TcpListener listener)> MakePairAsync(int port)
+{
+    var listener = new TcpListener(IPAddress.Loopback, port);
+    listener.Start();
+    var acceptTask = listener.AcceptTcpClientAsync();
+
+    var client = new PlaintextLink();
+    await client.ConnectAsync("127.0.0.1:" + port);
+
+    var accepted = await acceptTask;
+    var server = PlaintextLink.FromAccepted(accepted);
+
+    return (server, client, listener);
+}
+
+Console.WriteLine("=== 一、单文件传输（正常）===");
+{
+    var port = 19501;
+    var (server, client, listener) = await MakePairAsync(port);
+
+    var srcFile = Path.Combine(work, "hello.txt");
+    var content = "文件传输测试 · hello securelink · 中文也要对";
+    File.WriteAllText(srcFile, content);
+
+    var dest = Path.Combine(work, "recv1");
+    var sender = new FileTransfer(client);
+    var receiver = new FileTransfer(server);
+
+    var recvTask = receiver.ReceiveFileAsync(dest, TimeSpan.FromSeconds(10));
+    var sendResult = await sender.SendFileAsync(srcFile);
+    var recvResult = await recvTask;
+
+    Check("发送成功", sendResult.Bytes == new FileInfo(srcFile).Length);
+    Check("接收成功", recvResult.Bytes == sendResult.Bytes);
+    Check("校验值两端一致", recvResult.Sha256 == sendResult.Sha256);
+    Check("落盘内容逐字一致", File.ReadAllText(recvResult.SavedPath) == content);
+    Check("没有残留 .part 文件", !Directory.EnumerateFiles(dest, "*.part").Any());
+
+    await client.CloseAsync();
+    await server.CloseAsync();
+    listener.Stop();
+}
+
+Console.WriteLine();
+Console.WriteLine("=== 二、校验不符必须拒收并清掉半份 ===");
+{
+    var port = 19502;
+    var (server, client, listener) = await MakePairAsync(port);
+
+    var dest = Path.Combine(work, "recv2");
+    Directory.CreateDirectory(dest);
+    var receiver = new FileTransfer(server);
+    var recvTask = receiver.ReceiveFileAsync(dest, TimeSpan.FromSeconds(10));
+
+    // 手工发一帧 begin，申报的 sha256 是错的
+    var body = "tampered-content";
+    var wrongSha = new string('0', 64);
+    var begin = new XElement("transfer",
+        new XAttribute("kind", "begin"),
+        new XAttribute("name", "bad.bin"),
+        new XAttribute("size", body.Length),
+        new XAttribute("sha256", wrongSha));
+    await client.SendAsync(new MessageFrame(begin.ToString()));
+
+    var chunk = new XElement("transfer",
+        new XAttribute("kind", "chunk"),
+        new XAttribute("seq", 0),
+        new XAttribute("data", Convert.ToBase64String(Encoding.UTF8.GetBytes(body))));
+    await client.SendAsync(new MessageFrame(chunk.ToString()));
+
+    var end = new XElement("transfer",
+        new XAttribute("kind", "end"),
+        new XAttribute("sha256", wrongSha));
+    await client.SendAsync(new MessageFrame(end.ToString()));
+
+    var rejected = false;
+    try { await recvTask; }
+    catch (LinkException ex) { rejected = ex.Code == "VERIFY_FAILED"; }
+
+    Check("校验不符被拒", rejected);
+    Check("半份文件被清掉", !File.Exists(Path.Combine(dest, "bad.bin")));
+    Check("没有留下 .part", !Directory.EnumerateFiles(dest, "*.part").Any());
+
+    await client.CloseAsync();
+    await server.CloseAsync();
+    listener.Stop();
+}
+
+Console.WriteLine();
+Console.WriteLine("=== 三、路径穿越必须拒收 ===");
+{
+    var port = 19503;
+    var (server, client, listener) = await MakePairAsync(port);
+
+    var dest = Path.Combine(work, "recv3");
+    Directory.CreateDirectory(dest);
+    var receiver = new FileTransfer(server);
+    var recvTask = receiver.ReceiveFileAsync(dest, TimeSpan.FromSeconds(10));
+
+    var evil = new XElement("transfer",
+        new XAttribute("kind", "begin"),
+        new XAttribute("name", "../../etc/evil.txt"),
+        new XAttribute("size", 1),
+        new XAttribute("sha256", new string('a', 64)));
+    await client.SendAsync(new MessageFrame(evil.ToString()));
+
+    var rejected = false;
+    try { await recvTask; }
+    catch (LinkException ex) { rejected = ex.Code == "BAD_NAME"; }
+
+    Check("穿越路径被拒", rejected);
+
+    await client.CloseAsync();
+    await server.CloseAsync();
+    listener.Stop();
+}
+
+Console.WriteLine();
+Console.WriteLine("=== 四、技能包整体传输（正常）===");
+{
+    var port = 19504;
+    var (server, client, listener) = await MakePairAsync(port);
+
+    var srcDir = Path.Combine(work, "bundle-src", "MySkill");
+    Directory.CreateDirectory(Path.Combine(srcDir, "bin"));
+    File.WriteAllText(Path.Combine(srcDir, "SKILL.md"), "# MySkill\n说明文档");
+    File.WriteAllText(Path.Combine(srcDir, "bin", "tool.sh"), "echo hi");
+    File.WriteAllText(Path.Combine(srcDir, "config.txt"), "key=value");
+
+    var destRoot = Path.Combine(work, "bundle-recv");
+    var sender = new SkillBundleTransfer(client, TimeSpan.FromSeconds(10));
+    var receiver = new SkillBundleTransfer(server, TimeSpan.FromSeconds(10));
+
+    var recvTask = receiver.ReceiveBundleAsync(destRoot, TimeSpan.FromSeconds(10));
+    var sendResult = await sender.SendBundleAsync(srcDir);
+    var recvResult = await recvTask;
+
+    Check("发的文件数正确", sendResult.Files == 3);
+    Check("收的文件数正确", recvResult.Files == 3);
+    Check("技能包目录名保留", Path.GetFileName(recvResult.SavedDirectory) == "MySkill");
+
+    var recvSkill = Path.Combine(recvResult.SavedDirectory, "SKILL.md");
+    Check("SKILL.md 内容一致", File.Exists(recvSkill) && File.ReadAllText(recvSkill).Contains("说明文档"));
+    Check("子目录文件也在", File.Exists(Path.Combine(recvResult.SavedDirectory, "bin", "tool.sh")));
+    Check("没有残留 .part", !Directory.EnumerateFiles(recvResult.SavedDirectory, "*.part", SearchOption.AllDirectories).Any());
+
+    await client.CloseAsync();
+    await server.CloseAsync();
+    listener.Stop();
+}
+
+Console.WriteLine();
+Console.WriteLine("=== 五、技能包少件必须拒收 ===");
+{
+    var port = 19505;
+    var (server, client, listener) = await MakePairAsync(port);
+
+    var destRoot = Path.Combine(work, "bundle-recv2");
+    var receiver = new SkillBundleTransfer(server, TimeSpan.FromSeconds(5));
+    var recvTask = receiver.ReceiveBundleAsync(destRoot, TimeSpan.FromSeconds(5));
+
+    // 手工发：清单说两个文件，只传一个
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "bundle-begin"),
+        new XAttribute("name", "PartialSkill"),
+        new XAttribute("count", 2)).ToString()));
+
+    var one = "only-one";
+    var sha1 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(one))).ToLowerInvariant();
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "manifest"),
+        new XAttribute("path", "one.txt"),
+        new XAttribute("size", one.Length),
+        new XAttribute("sha256", sha1)).ToString()));
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "manifest"),
+        new XAttribute("path", "two.txt"),
+        new XAttribute("size", 5),
+        new XAttribute("sha256", new string('b', 64))).ToString()));
+
+    // 传第一个
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "begin"),
+        new XAttribute("name", "one.txt"),
+        new XAttribute("size", one.Length),
+        new XAttribute("sha256", sha1)).ToString()));
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "chunk"),
+        new XAttribute("seq", 0),
+        new XAttribute("data", Convert.ToBase64String(Encoding.UTF8.GetBytes(one)))).ToString()));
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "end"),
+        new XAttribute("sha256", sha1)).ToString()));
+
+    // 直接宣告包结束，但少一个文件
+    await client.SendAsync(new MessageFrame(new XElement("transfer",
+        new XAttribute("kind", "bundle-end"),
+        new XAttribute("ok", "true")).ToString()));
+
+    var rejected = false;
+    try { await recvTask; }
+    catch (LinkException ex) { rejected = ex.Code == "INCOMPLETE"; }
+
+    Check("少件被拒", rejected);
+
+    await client.CloseAsync();
+    await server.CloseAsync();
+    listener.Stop();
+}
+
+Console.WriteLine();
+Console.WriteLine("=== 六、权限不随字节传递（Unix 才有执行位）===");
+
+if (OperatingSystem.IsWindows())
+{
+    Console.WriteLine("[SKIP] Windows 没有 Unix 执行位，本组不适用");
+}
+else
+{
+    var (pserver, pclient, plistener) = await MakePairAsync(19506);
+
+    var permSrc = Path.Combine(work, "perm-src");
+    Directory.CreateDirectory(permSrc);
+    var srcScript = Path.Combine(permSrc, "run.sh");
+    File.WriteAllText(srcScript, "#!/bin/sh" + Environment.NewLine + "echo ok" + Environment.NewLine);
+    File.SetUnixFileMode(srcScript,
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+    Check("源文件确实带执行位",
+        (File.GetUnixFileMode(srcScript) & UnixFileMode.UserExecute) != 0);
+
+    var permDst = Path.Combine(work, "perm-dst");
+    var permSender = new FileTransfer(pclient);
+    var permReceiver = new FileTransfer(pserver);
+
+    var permRecvTask = permReceiver.ReceiveFileAsync(permDst, TimeSpan.FromSeconds(10));
+    await permSender.SendFileAsync(srcScript, "run.sh");
+    var permResult = await permRecvTask;
+
+    var receivedMode = File.GetUnixFileMode(permResult.SavedPath);
+    Check("传输后没有执行位（刻意不传，防平台分支）",
+        (receivedMode & UnixFileMode.UserExecute) == 0);
+    Check("内容依然逐字一致",
+        File.ReadAllText(permResult.SavedPath) == File.ReadAllText(srcScript));
+
+    await pclient.CloseAsync();
+    await pserver.CloseAsync();
+    plistener.Stop();
+}
+
+Directory.Delete(work, true);
+
+Console.WriteLine();
+Console.WriteLine("--- PASS " + pass + " · FAIL " + fail + " ---");
+return fail == 0 ? 0 : 1;
