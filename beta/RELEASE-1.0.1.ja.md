@@ -60,4 +60,4 @@ Windows では `slt\slt.cmd`、引数は同じです。
 
 ## ライセンス
 
-MIT — [LICENSE](LICENSE) を参照してください。
+MIT — [LICENSE](../LICENSE) を参照してください。

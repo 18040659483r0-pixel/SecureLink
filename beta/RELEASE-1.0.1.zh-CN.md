@@ -60,4 +60,4 @@ Windows 用 `slt\slt.cmd`，参数一样。
 
 ## 许可
 
-MIT —— 见 [LICENSE](LICENSE)。
+MIT —— 见 [LICENSE](../LICENSE)。
