@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Xml.Linq;
@@ -15,6 +16,8 @@ if (args[0] is "--version" or "-v" or "version")
 
 var cmd = args[0].ToLowerInvariant();
 var rest = args.Skip(1).ToArray();
+var statePath = LinkStateStore.DefaultPath();
+var eventPath = EventStore.DefaultPathFor(statePath);
 
 try
 {
@@ -32,6 +35,24 @@ try
                 if (rest[i] == "--dest") dest = rest[i + 1];
             }
 
+            // ── 第 0 步硬闸门：窗口没开就不许起服务 ──
+            var noUi = Array.IndexOf(rest, "--no-ui") >= 0;
+            if (!UiPresence.IsFresh(statePath))
+            {
+                if (!noUi)
+                {
+                    Console.Error.WriteLine("[slt serve] 窗口没在跑 —— 拒绝起服务。");
+                    Console.Error.WriteLine("[slt serve] 先开窗口：slt ui");
+                    Console.Error.WriteLine("[slt serve] 确实要无窗口起服务：加 --no-ui（会被记入事件）");
+                    EventStore.Append(eventPath, EventKinds.UiGateBlocked,
+                        subject: "slt serve", detail: "窗口不在，拒绝起服务");
+                    return 3;
+                }
+                Console.WriteLine("[slt serve] [警告] 无窗口运行（--no-ui）—— 这次操作桌面看不到，事后请查事件记录。");
+                EventStore.Append(eventPath, EventKinds.UiGateBypassed,
+                    subject: "slt serve", detail: "--no-ui 显式跳过窗口闸门");
+            }
+
             var address = bind.Equals("any", StringComparison.OrdinalIgnoreCase)
                 ? IPAddress.Any
                 : IPAddress.Parse(bind);
@@ -40,7 +61,10 @@ try
             Console.WriteLine("[slt serve] 绑定 " + address + ":" + port);
             Console.WriteLine("[slt serve] 接收目录 " + dest);
             Console.WriteLine("[slt serve] Ctrl+C 停止");
+            EventStore.Append(eventPath, EventKinds.ServeStarted,
+                subject: "slt serve", peer: address + ":" + port, detail: "接收目录 " + dest);
 
+            LinkStateStore.MarkServing(statePath, address + ":" + port, dest);
             var listener = new TcpListener(address, port);
             listener.Start();
 
@@ -57,7 +81,10 @@ try
             }
             catch (OperationCanceledException) { }
             finally { listener.Stop(); }
+            LinkStateStore.ClearServing(statePath);
 
+            EventStore.Append(eventPath, EventKinds.ServeStopped,
+                subject: "slt serve", peer: address + ":" + port);
             Console.WriteLine("[slt serve] 已停止");
             return 0;
         }
@@ -69,12 +96,26 @@ try
                 Console.Error.WriteLine("用法: slt send <host:port> <文件路径>");
                 return 2;
             }
-            await using var link = new PlaintextLink();
-            await link.ConnectAsync(rest[0]);
-            var t = new FileTransfer(link);
-            var r = await t.SendFileAsync(rest[1]);
-            Console.WriteLine("已发送 " + r.Name + " · " + r.Bytes + " 字节 · " + r.Chunks + " 块 · sha256 " + r.Sha256);
-            return 0;
+            var peer0 = rest[0];
+            try
+            {
+                await using var link = new PlaintextLink();
+                await link.ConnectAsync(peer0);
+                var t = new FileTransfer(link);
+                var r = await t.SendFileAsync(rest[1]);
+                LinkStateStore.RecordOk(statePath, peer0, "file", r.Name, r.Bytes, sending: true);
+                EventStore.Append(eventPath, EventKinds.FileSent, subject: r.Name, peer: peer0,
+                    detail: r.Bytes + " 字节 · sha256 " + r.Sha256);
+                Console.WriteLine("已发送 " + r.Name + " · " + r.Bytes + " 字节 · " + r.Chunks + " 块 · sha256 " + r.Sha256);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                LinkStateStore.RecordFail(statePath, peer0, "file", rest[1], ex.Message, sending: true);
+                EventStore.Append(eventPath, EventKinds.TransferFailed, subject: rest[1], peer: peer0,
+                    detail: ex.Message, ok: false);
+                throw;
+            }
         }
 
         case "sendbundle":
@@ -84,14 +125,201 @@ try
                 Console.Error.WriteLine("用法: slt sendbundle <host:port> <目录> [包名]");
                 return 2;
             }
-            await using var link = new PlaintextLink();
-            await link.ConnectAsync(rest[0]);
-            var t = new SkillBundleTransfer(link);
-            var r = await t.SendBundleAsync(rest[1], rest.Length > 2 ? rest[2] : null);
-            Console.WriteLine("已发送技能包 " + r.Name + " · " + r.Files + " 个文件 · " + r.Bytes + " 字节");
+            var peer1 = rest[0];
+            var bundleName = rest.Length > 2 ? rest[2] : null;
+            try
+            {
+                await using var link = new PlaintextLink();
+                await link.ConnectAsync(peer1);
+                var t = new SkillBundleTransfer(link);
+                var r = await t.SendBundleAsync(rest[1], bundleName);
+                LinkStateStore.RecordOk(statePath, peer1, "bundle", r.Name, r.Bytes, sending: true);
+                EventStore.Append(eventPath, EventKinds.BundleSent, subject: r.Name, peer: peer1,
+                    detail: r.Files + " 个文件 · " + r.Bytes + " 字节");
+                Console.WriteLine("已发送技能包 " + r.Name + " · " + r.Files + " 个文件 · " + r.Bytes + " 字节");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                LinkStateStore.RecordFail(statePath, peer1, "bundle", bundleName ?? rest[1], ex.Message, sending: true);
+                EventStore.Append(eventPath, EventKinds.TransferFailed,
+                    subject: bundleName ?? rest[1], peer: peer1, detail: ex.Message, ok: false);
+                throw;
+            }
+        }
+
+
+        case "ui":
+        {
+            // 窗口是独立进程：命令行跑完就退出，窗口要一直挂着显示状态。
+            var exe = OperatingSystem.IsWindows() ? "sltui.exe" : "sltui";
+            var path = Path.Combine(AppContext.BaseDirectory, exe);
+            if (!File.Exists(path))
+            {
+                Console.Error.WriteLine("找不到窗口程序: " + path);
+                Console.Error.WriteLine("提示: 发布目录里应有 " + exe + "；源码树里请先 dotnet publish SecureLink/Ui。");
+                return 1;
+            }
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+
+            // 等几秒等心跳出现：后面的 serve 用这个判断窗口在不在，
+            // 否则用户刚敲完 ui 立刻 serve 会撞到「还没写心跳」的窗口期。
+            var beatSeen = false;
+            for (var i = 0; i < 40; i++)
+            {
+                if (UiPresence.IsFresh(statePath, 10)) { beatSeen = true; break; }
+                System.Threading.Thread.Sleep(100);
+            }
+            if (beatSeen) Console.WriteLine("已启动窗口: " + path);
+            else
+            {
+                Console.WriteLine("已启动窗口（但 4 秒内未见心跳）: " + path);
+                Console.WriteLine("若桌面上没看到窗口，可能是图形环境不可用或程序自身报错；请检查同目录 stderr 或直接运行 " + path);
+            }
             return 0;
         }
 
+        case "events":
+        {
+            var count = 20;
+            for (var i = 0; i + 1 < rest.Length; i++)
+                if (rest[i] == "--count" && int.TryParse(rest[i + 1], out var c) && c > 0) count = c;
+
+            var list = EventStore.Recent(eventPath, count);
+            Console.WriteLine("事件文件 : " + eventPath);
+            Console.WriteLine("最近 " + list.Count + " 条（旧→新）：");
+            Console.WriteLine();
+            foreach (var e in list)
+            {
+                var mark = e.Ok ? "✅" : "❌";
+                Console.WriteLine(mark + " " + e.At + "  " + e.Kind);
+                if (!string.IsNullOrEmpty(e.Subject)) Console.WriteLine("     主体: " + e.Subject);
+                if (!string.IsNullOrEmpty(e.Peer)) Console.WriteLine("     对端: " + e.Peer);
+                if (!string.IsNullOrEmpty(e.Detail)) Console.WriteLine("     详情: " + e.Detail);
+            }
+            if (list.Count == 0) Console.WriteLine("(还没有任何事件)");
+            return 0;
+        }
+
+        case "status":
+        {
+            // 2026-12-06 · OC 交接 P0-3：分两栏。
+            Console.WriteLine("状态文件 : " + statePath);
+            var st = LinkStateStore.Read(statePath);
+            Console.WriteLine();
+            Console.WriteLine("──────── 本机服务（status.xml）────────");
+            var (servingAt, servingSince, servingDest) = LinkStateStore.ReadServing(statePath);
+            Console.WriteLine("监听状态 : " + (string.IsNullOrEmpty(servingAt) ? "未在监听" : "正在监听 " + servingAt));
+            Console.WriteLine("启动时刻 : " + (servingSince?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "(无)"));
+            Console.WriteLine("接收目录 : " + (servingDest ?? "(无)"));
+            Console.WriteLine("最近对端 : " + (st.LastPeer ?? "(还没通信过)"));
+            Console.WriteLine("最近通信 : " + (st.LastAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "(无)"));
+            Console.WriteLine("最近类型 : " + (st.LastKind ?? "(无)"));
+            Console.WriteLine("最近名字 : " + (st.LastName ?? "(无)"));
+            Console.WriteLine("最近字节 : " + st.LastBytes);
+            Console.WriteLine("最近结果 : " + (st.LastKind is null ? "(无)" : (st.LastOk ? "成功" : ("失败 " + (st.LastError ?? "?")))));
+            Console.WriteLine("发出次数 : " + st.SendCount);
+            Console.WriteLine("收到次数 : " + st.ReceiveCount);
+            Console.WriteLine();
+
+            Console.WriteLine("──────── 已知对端（peers.xml）────────");
+            var book = LinkPeerBook.Load(LinkPeerBook.PathForState(statePath));
+            if (book.Peers.Length == 0)
+            {
+                Console.WriteLine("(还没跟任何对端通信过)");
+            }
+            else
+            {
+                foreach (var p in book.Peers)
+                {
+                    Console.WriteLine("对端     : " + p.Endpoint);
+                    Console.WriteLine("  首次通信: " + (string.IsNullOrEmpty(p.FirstSeen) ? "(无)" : p.FirstSeen));
+                    Console.WriteLine("  最近通信: " + (string.IsNullOrEmpty(p.LastSeen) ? "(无)" : p.LastSeen));
+                    Console.WriteLine("  最近类型: " + (string.IsNullOrEmpty(p.LastKind) ? "(无)" : p.LastKind));
+                    Console.WriteLine("  最近名字: " + (string.IsNullOrEmpty(p.LastName) ? "(无)" : p.LastName));
+                    Console.WriteLine("  最近字节: " + p.LastBytes);
+                    Console.WriteLine("  最近结果: " + (p.LastOk == "true" ? "成功" : (string.IsNullOrEmpty(p.LastError) ? "失败" : "失败 " + p.LastError)));
+                    Console.WriteLine("  发出/收到: " + p.SendCount + " / " + p.RecvCount);
+                }
+            }
+            Console.WriteLine();
+            Console.WriteLine("说明: 两栏都落在状态文件与对端登记表里，wb reset 不会动它们。");
+            Console.WriteLine("      登记表只记「跟谁传过、成没成」，不含任何令牌。");
+            return 0;
+        }
+
+        case "peers":
+        {
+            // 2026-12-06 · OC 交接 P0-2：查对端登记表。
+            var book = LinkPeerBook.Load(LinkPeerBook.PathForState(statePath));
+            Console.WriteLine("登记表文件 : " + LinkPeerBook.PathForState(statePath));
+
+            // 2026-12-06 · OC 交接 P0-2：--probe 逐个探「还在不在」。
+            // 只发无副作用探询，不传任何文件、不改状态、不写事件。
+            var probe = Array.IndexOf(rest, "--probe") >= 0;
+            if (probe && book.Peers.Length > 0)
+            {
+                Console.WriteLine("（探询模式：只问「在不在、什么平台」，不传文件、不改状态）");
+                var anyChange = false;
+                foreach (var p in book.Peers)
+                {
+                    // 入站记录的对端地址是对方的**临时端口**，回连必失败 —— 别徒劳去探。
+                    if (p.Direction == "inbound")
+                    {
+                        Console.WriteLine("  跳过 " + p.Endpoint + "（它连我的临时端口，不可回连；等它下次来连即可）");
+                        continue;
+                    }
+                    Console.Write("  探测 " + p.Endpoint + " ... ");
+                    try
+                    {
+                        await using var pl = new PlaintextLink();
+                        await pl.ConnectAsync(p.Endpoint);
+                        var pingFrame = new XElement("transfer", new XAttribute("kind", "ping"));
+                        await pl.SendAsync(new MessageFrame(pingFrame.ToString()));
+                        var rep = await pl.ReceiveAsync(TimeSpan.FromSeconds(5));
+                        if (rep is null) { Console.WriteLine("无回包"); continue; }
+                        var x = XElement.Parse(rep.Text);
+                        if (x.Name.LocalName != "pong") { Console.WriteLine("回的不是 pong: " + x.Name.LocalName); continue; }
+                        var plat = (string?)x.Attribute("platform") ?? "";
+                        var ver = (string?)x.Attribute("version") ?? "";
+                        if (!string.IsNullOrEmpty(plat)) p.Platform = plat;
+                        if (!string.IsNullOrEmpty(ver)) p.Version = ver;
+                        anyChange = true;
+                        Console.WriteLine("在线 · 平台 " + plat + " · 版本 " + ver);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("不可达（" + ex.Message + "）");
+                    }
+                }
+                if (anyChange) LinkPeerBook.Save(LinkPeerBook.PathForState(statePath), book);
+                Console.WriteLine();
+            }
+
+            if (book.Peers.Length == 0)
+            {
+                Console.WriteLine("(还没跟任何对端通信过)");
+                return 0;
+            }
+            foreach (var p in book.Peers)
+            {
+                Console.WriteLine();
+                Console.WriteLine("对端     : " + p.Endpoint);
+                Console.WriteLine("  名称   : " + (string.IsNullOrEmpty(p.Name) ? "(无)" : p.Name));
+                Console.WriteLine("  首次通信: " + (string.IsNullOrEmpty(p.FirstSeen) ? "(无)" : p.FirstSeen));
+                Console.WriteLine("  最近通信: " + (string.IsNullOrEmpty(p.LastSeen) ? "(无)" : p.LastSeen));
+                Console.WriteLine("  最近类型: " + (string.IsNullOrEmpty(p.LastKind) ? "(无)" : p.LastKind));
+                Console.WriteLine("  最近名字: " + (string.IsNullOrEmpty(p.LastName) ? "(无)" : p.LastName));
+                Console.WriteLine("  最近字节: " + p.LastBytes);
+                Console.WriteLine("  最近结果: " + (p.LastOk == "true" ? "成功" : (string.IsNullOrEmpty(p.LastError) ? "失败" : "失败 " + p.LastError)));
+                Console.WriteLine("  发出/收到: " + p.SendCount + " / " + p.RecvCount);
+                Console.WriteLine("  平台   : " + (string.IsNullOrEmpty(p.Platform) ? "(未探询；用 slt peers --probe)" : p.Platform));
+                Console.WriteLine("  版本   : " + (string.IsNullOrEmpty(p.Version) ? "(未探询；用 slt peers --probe)" : p.Version));
+            }
+            Console.WriteLine();
+            Console.WriteLine("提示: 登记表只记「跟谁传过、成没成」，不含令牌 —— 拿到它也不能替你对对端做什么。");
+            return 0;
+        }
 
         case "help":
         default:
@@ -108,6 +336,7 @@ catch (Exception ex)
 static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationToken ct)
 {
     var from = accepted.Client.RemoteEndPoint?.ToString() ?? "?";
+    var sp = LinkStateStore.DefaultPath();
     try
     {
         await using var link = PlaintextLink.FromAccepted(accepted);
@@ -121,13 +350,33 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
         {
             var bt = new SkillBundleTransfer(link);
             var r = await bt.ReceiveBundleNextAsync(dest, x, TimeSpan.FromSeconds(600), ct);
+            LinkStateStore.RecordOk(sp, from, "bundle", r.Name, r.Bytes, sending: false);
+            EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.BundleReceived,
+                subject: r.Name, peer: from, detail: r.Files + " 个文件 · " + r.Bytes + " 字节 → " + r.SavedDirectory);
             Console.WriteLine("[slt serve] 收到技能包 " + r.Name + " · " + r.Files + " 个文件 · " + r.Bytes + " 字节 → " + r.SavedDirectory);
         }
         else if (kind == "begin")
         {
             var ft = new FileTransfer(link);
             var r = await ft.ReceiveNextAsync(dest, null, x, TimeSpan.FromSeconds(300), ct);
+            LinkStateStore.RecordOk(sp, from, "file", r.Name, r.Bytes, sending: false);
+            EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.FileReceived,
+                subject: r.Name, peer: from, detail: r.Bytes + " 字节 → " + r.SavedPath);
             Console.WriteLine("[slt serve] 收到文件 " + r.Name + " · " + r.Bytes + " 字节 → " + r.SavedPath);
+        }
+        else if (kind == "ping")
+        {
+            // 2026-12-06 · OC 交接 P0-2：无副作用探询。
+            // 只回平台与版本，**不碰任何文件、不改状态、不写事件** ——
+            // 它不是传输，是「你在不在」的一句问话。
+            var platform = OperatingSystem.IsWindows() ? "windows"
+                : OperatingSystem.IsMacOS() ? "macos"
+                : OperatingSystem.IsLinux() ? "linux" : "unknown";
+            var version = typeof(PlaintextLink).Assembly.GetName().Version?.ToString(3) ?? "?";
+            var pong = new XElement("pong",
+                new XAttribute("platform", platform),
+                new XAttribute("version", version));
+            await link.SendAsync(new MessageFrame(pong.ToString()), ct);
         }
         else
         {
@@ -136,6 +385,9 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
     }
     catch (Exception ex)
     {
+        LinkStateStore.RecordFail(sp, from, "recv", null, ex.Message, sending: false);
+        EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.TransferFailed,
+            subject: null, peer: from, detail: ex.Message, ok: false);
         Console.WriteLine("[slt serve] " + from + " 处理失败: " + ex.Message);
     }
 }
@@ -143,6 +395,19 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
 static int Usage()
 {
     Console.WriteLine("slt —— SecureLink 传输工具");
+    Console.WriteLine();
+    Console.WriteLine("  slt ui");
+    Console.WriteLine("      打开独立窗口（显示监听、配对、传输与最近动作）");
+    Console.WriteLine();
+    Console.WriteLine("  slt events [--count N]");
+    Console.WriteLine("      看最近发生过什么（谁传了什么、落在哪、成没成）");
+    Console.WriteLine();
+    Console.WriteLine("  slt status");
+    Console.WriteLine("      看状态（本机服务 / 已知对端 两栏；跨 session 续连用）");
+
+    Console.WriteLine("  slt peers [--probe]");
+    Console.WriteLine("      列出跟哪些对端通信过、最近成没成（peers.xml）");
+    Console.WriteLine("      --probe 逐个探「还在不在」（只问平台/版本，不传文件、不改状态；入站记录自动跳过）");
     Console.WriteLine();
     Console.WriteLine("  slt serve [--bind IP] [--port 8790] [--dest 目录]");
     Console.WriteLine("      监听并接收（自动区分文件与技能包），Ctrl+C 停止");
