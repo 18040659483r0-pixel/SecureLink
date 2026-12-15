@@ -8,6 +8,7 @@
 - 真的没有图形环境时：`slt serve --no-ui` 显式跳过；跳过会被记进事件（`ui-gate-bypassed`），事后可查
 - 为什么立这道闸门：窗口是独立进程，命令行不去拉它，它就永远不出现 —— 2026-12-04 控 002 那次桌面空着，就是因为它从没被拉起来。传了什么、落在哪、成没成，主人**当场**要看得到。
 - 顺序：`slt ui` → 看见窗口 → `slt serve`。**把这一步当铁律，不做完不要往下走。**
+- **2026-12-16 起：窗口自己带服务** —— 打开窗口（`sltui` / `sltui.exe`，或 `slt ui`）时会在后台自动起接收服务（端口取环境变量 `SLT_PORT`，默认 8790；`SLT_BIND` / `SLT_DEST` / `SLT_AGENT` / `SLT_CODE` 同），关掉窗口即停。**默认入口就是窗口程序本身**，不需要再另开终端敲 `slt serve`；`slt serve` 仍保留（`--no-ui` 老用法照旧）。
 
 ## 什么时候用它
 
@@ -192,3 +193,18 @@ dist\win-x64\slt.cmd send 192.168.1.10:8790 myfile.txt
 - `src/SkillBundleTransfer.cs` 技能包传输
 - `Cli/` 命令行（`slt`）
 - `SelfTest/` 自测（16 项）
+
+## 同机多实例：默认「每个 WB 实例一个自己的 HOME」（2026-12-16 定）
+
+**默认规则：同一台电脑上同时开多个 WB 实例（各自进受控模式）时，每个实例必须有自己的 `HOME`。**
+
+为什么：运行时的远程工具面端点路径是按 `HOME` 拼的 —— `$HOME/.agentruntime/remote-tool/face.sock`。
+同一个 HOME 的两个实例会撞在同一个 socket 上（第二个起不来 / 可能顶掉前一个）。
+**不需要改 WB 本体** —— 受控模式不认「谁在控制我」；「谁控制谁」全在 skill 侧的名册里。
+
+**标准做法**
+1. 启动每个实例时给它自己的 HOME：`HOME=~/.wb-001 …`
+2. 把端点登记进名册（**显式给路径**）：
+   `rtf attach wb-001 ~/.wb-001/.agentruntime/remote-tool/face.sock`
+3. 调用时指定目标：`rtf call <对端IP:端口> read path /etc/hosts --instance wb-001`
+4. 看名册：`rtf instances` —— 每个名字应指向**不同**的 socket 路径。

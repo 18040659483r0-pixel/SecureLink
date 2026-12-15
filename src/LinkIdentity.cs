@@ -30,11 +30,15 @@ public static class LinkHandshake
     /// <summary>生成六位数字配对码（不足六位前补零）。</summary>
     public static string NewCode() => Random.Shared.Next(0, 1_000_000).ToString("D6");
 
-    public static XElement HelloFrame(string agent, string code)
-        => new("transfer",
+    public static XElement HelloFrame(string agent, string code, string? initiator = null)
+    {
+        var x = new XElement("transfer",
             new XAttribute("kind", KindHello),
             new XAttribute("agent", agent),
             new XAttribute("code", code));
+        if (!string.IsNullOrEmpty(initiator)) x.Add(new XAttribute("as", initiator));
+        return x;
+    }
 
     public static XElement WelcomeFrame(string agent)
         => new("transfer", new XAttribute("kind", KindWelcome), new XAttribute("agent", agent));
@@ -55,9 +59,9 @@ public static class LinkHandshake
     }
 
     /// <summary>客户端：先发 hello 再等欢迎；被拒即抛 LinkException("DENIED", 原因)。</summary>
-    public static async Task HelloAsync(ILink link, string agent, string code, CancellationToken ct = default)
+    public static async Task HelloAsync(ILink link, string agent, string code, string? initiator = null, CancellationToken ct = default)
     {
-        await link.SendAsync(new MessageFrame(HelloFrame(agent, code).ToString()), ct);
+        await link.SendAsync(new MessageFrame(HelloFrame(agent, code, initiator).ToString()), ct);
         var rep = await link.ReceiveAsync(TimeSpan.FromSeconds(15), ct)
             ?? throw new LinkException("HELLO_TIMEOUT", "对端没有回应 hello");
         var x = XElement.Parse(rep.Text);

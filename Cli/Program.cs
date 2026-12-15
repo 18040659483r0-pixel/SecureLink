@@ -81,7 +81,13 @@ try
 
             LinkStateStore.MarkServing(statePath, address + ":" + port, dest);
             var listener = new TcpListener(address, port);
-            listener.Start();
+            try { listener.Start(); }
+            catch (System.Net.Sockets.SocketException)
+            {
+                Console.Error.WriteLine("[slt serve] 端口 " + port + " 已被占用 —— 已有 serve 在跑，或端口被别的程序占了。");
+                Console.Error.WriteLine("[slt serve] 一份技能只开一个实例。");
+                return 4;
+            }
 
             using var cts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -118,7 +124,7 @@ try
                 await using var link = new PlaintextLink();
                 await link.ConnectAsync(peer0);
                 if (wantAgent0 is not null)
-                    await LinkHandshake.HelloAsync(link, wantAgent0, wantCode0 ?? "");
+                    await LinkHandshake.HelloAsync(link, wantAgent0, wantCode0 ?? "", AsInitiator(rest));
                 var t = new FileTransfer(link);
                 var r = await t.SendFileAsync(rest[1]);
                 LinkStateStore.RecordOk(statePath, peer0, "file", r.Name, r.Bytes, sending: true);
@@ -151,7 +157,7 @@ try
                 await using var link = new PlaintextLink();
                 await link.ConnectAsync(peer1);
                 if (wantAgent1 is not null)
-                    await LinkHandshake.HelloAsync(link, wantAgent1, wantCode1 ?? "");
+                    await LinkHandshake.HelloAsync(link, wantAgent1, wantCode1 ?? "", AsInitiator(rest));
                 var t = new SkillBundleTransfer(link);
                 var r = await t.SendBundleAsync(rest[1], bundleName);
                 LinkStateStore.RecordOk(statePath, peer1, "bundle", r.Name, r.Bytes, sending: true);
@@ -386,6 +392,11 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
                 }
             }
             await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "").ToString()), ct);
+            var asName = (string?)x.Attribute("as");
+            if (!string.IsNullOrEmpty(asName))
+                EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.TrustPaired,
+                    subject: "hello", peer: from,
+                    detail: "发起方 " + asName + " → 目标 " + (myAgent ?? "(未设名)"));
             peek = await link.ReceiveAsync(TimeSpan.FromSeconds(120), ct);
             if (peek is null) return;
             x = XElement.Parse(peek.Text);
@@ -447,6 +458,13 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
 }
 
 // 从参数里剥掉 --agent / --code（身份握手用），剩下的仍是原位置参数
+static string? AsInitiator(string[] args)
+{
+    for (var i = 0; i + 1 < args.Length; i++)
+        if (args[i] == "--as") return args[i + 1];
+    return null;
+}
+
 static string[] StripIdentity(string[] args, out string? agent, out string? code)
 {
     agent = null; code = null;
@@ -455,6 +473,7 @@ static string[] StripIdentity(string[] args, out string? agent, out string? code
     {
         if (args[i] == "--agent" && i + 1 < args.Length) { agent = args[i + 1]; i++; continue; }
         if (args[i] == "--code" && i + 1 < args.Length) { code = args[i + 1]; i++; continue; }
+        if (args[i] == "--as" && i + 1 < args.Length) { i++; continue; }
         kept.Add(args[i]);
     }
     return kept.ToArray();
