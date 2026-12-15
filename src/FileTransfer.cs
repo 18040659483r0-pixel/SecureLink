@@ -229,6 +229,9 @@ public sealed class FileTransfer
             ?? throw new LinkException("ACK_TIMEOUT", "等不到对端回执");
 
         var ack = XElement.Parse(ackFrame.Text);
+        // 握手被拒时对端回的是 denied 帧 —— 直接把原因抛出来，别报成「不是 ack」
+        if ((string?)ack.Attribute("kind") == "denied")
+            throw new LinkException("DENIED", (string?)ack.Attribute("reason") ?? "对端拒绝");
         if (ack.Name.LocalName != "transfer" || (string?)ack.Attribute("kind") != "ack")
             throw new LinkException("BAD_ACK", "对端回的不是 ack: " + ack.Name.LocalName);
 

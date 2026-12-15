@@ -35,6 +35,14 @@ try
                 if (rest[i] == "--dest") dest = rest[i + 1];
             }
 
+            // 实例身份：同一主机上可能跑多个 WB 实例，靠名字 + 配对码分清「你找的是哪一个」。
+            string? instanceAgent = null, instanceCode = null;
+            for (var i = 0; i + 1 < rest.Length; i++)
+            {
+                if (rest[i] == "--agent") instanceAgent = rest[i + 1];
+                if (rest[i] == "--code") instanceCode = rest[i + 1];
+            }
+
             // ── 第 0 步硬闸门：窗口没开就不许起服务 ──
             var noUi = Array.IndexOf(rest, "--no-ui") >= 0;
             if (!UiPresence.IsFresh(statePath))
@@ -60,6 +68,13 @@ try
             Directory.CreateDirectory(dest);
             Console.WriteLine("[slt serve] 绑定 " + address + ":" + port);
             Console.WriteLine("[slt serve] 接收目录 " + dest);
+            // 实例身份：同一台主机上跑多个 WB 实例时，靠名字 + 配对码分清「你找的是哪一个」。
+            if (!string.IsNullOrEmpty(instanceAgent))
+            {
+                instanceCode ??= LinkHandshake.NewCode();
+                LinkStateStore.SetIdentity(statePath, instanceAgent!, instanceCode!);
+                Console.WriteLine("[slt serve] 实例名 " + instanceAgent + " · 配对码 " + instanceCode);
+            }
             Console.WriteLine("[slt serve] Ctrl+C 停止");
             EventStore.Append(eventPath, EventKinds.ServeStarted,
                 subject: "slt serve", peer: address + ":" + port, detail: "接收目录 " + dest);
@@ -91,9 +106,10 @@ try
 
         case "send":
         {
+            rest = StripIdentity(rest, out var wantAgent0, out var wantCode0);
             if (rest.Length < 2)
             {
-                Console.Error.WriteLine("用法: slt send <host:port> <文件路径>");
+                Console.Error.WriteLine("用法: slt send <host:port> <文件路径> [--agent 实例名 --code 配对码]");
                 return 2;
             }
             var peer0 = rest[0];
@@ -101,6 +117,8 @@ try
             {
                 await using var link = new PlaintextLink();
                 await link.ConnectAsync(peer0);
+                if (wantAgent0 is not null)
+                    await LinkHandshake.HelloAsync(link, wantAgent0, wantCode0 ?? "");
                 var t = new FileTransfer(link);
                 var r = await t.SendFileAsync(rest[1]);
                 LinkStateStore.RecordOk(statePath, peer0, "file", r.Name, r.Bytes, sending: true);
@@ -120,9 +138,10 @@ try
 
         case "sendbundle":
         {
+            rest = StripIdentity(rest, out var wantAgent1, out var wantCode1);
             if (rest.Length < 2)
             {
-                Console.Error.WriteLine("用法: slt sendbundle <host:port> <目录> [包名]");
+                Console.Error.WriteLine("用法: slt sendbundle <host:port> <目录> [包名] [--agent 实例名 --code 配对码]");
                 return 2;
             }
             var peer1 = rest[0];
@@ -131,6 +150,8 @@ try
             {
                 await using var link = new PlaintextLink();
                 await link.ConnectAsync(peer1);
+                if (wantAgent1 is not null)
+                    await LinkHandshake.HelloAsync(link, wantAgent1, wantCode1 ?? "");
                 var t = new SkillBundleTransfer(link);
                 var r = await t.SendBundleAsync(rest[1], bundleName);
                 LinkStateStore.RecordOk(statePath, peer1, "bundle", r.Name, r.Bytes, sending: true);
@@ -282,8 +303,10 @@ try
                         if (x.Name.LocalName != "pong") { Console.WriteLine("回的不是 pong: " + x.Name.LocalName); continue; }
                         var plat = (string?)x.Attribute("platform") ?? "";
                         var ver = (string?)x.Attribute("version") ?? "";
+                        var ag = (string?)x.Attribute("agent") ?? "";
                         if (!string.IsNullOrEmpty(plat)) p.Platform = plat;
                         if (!string.IsNullOrEmpty(ver)) p.Version = ver;
+                        if (!string.IsNullOrEmpty(ag)) p.Agent = ag;
                         anyChange = true;
                         Console.WriteLine("在线 · 平台 " + plat + " · 版本 " + ver);
                     }
@@ -346,6 +369,36 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
         var x = XElement.Parse(peek.Text);
         var kind = (string?)x.Attribute("kind") ?? "";
 
+        // 实例身份握手：本实例设了 WB-AGENT 名字时，客户端必须先用 hello 报名字与配对码。
+        var (myAgent, myCode) = LinkStateStore.ReadIdentity(sp);
+        if (kind == LinkHandshake.KindHello)
+        {
+            if (!string.IsNullOrEmpty(myAgent))
+            {
+                var (ok, reason) = LinkHandshake.Verify(x, myAgent, myCode ?? "");
+                if (!ok)
+                {
+                    await link.SendAsync(new MessageFrame(LinkHandshake.DeniedFrame(reason!).ToString()), ct);
+                    EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.TrustRejected,
+                        subject: "hello", peer: from, detail: reason!, ok: false);
+                    Console.WriteLine("[slt serve] 拒 " + from + "：" + reason);
+                    return;
+                }
+            }
+            await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "").ToString()), ct);
+            peek = await link.ReceiveAsync(TimeSpan.FromSeconds(120), ct);
+            if (peek is null) return;
+            x = XElement.Parse(peek.Text);
+            kind = (string?)x.Attribute("kind") ?? "";
+        }
+        else if (!string.IsNullOrEmpty(myAgent) && kind != "ping")
+        {
+            var reason = "NEED_HELLO: 本实例 " + myAgent + " 要求先报实例名与配对码";
+            await link.SendAsync(new MessageFrame(LinkHandshake.DeniedFrame(reason).ToString()), ct);
+            Console.WriteLine("[slt serve] 拒 " + from + "：" + reason);
+            return;
+        }
+
         if (kind == "bundle-begin")
         {
             var bt = new SkillBundleTransfer(link);
@@ -376,6 +429,7 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
             var pong = new XElement("pong",
                 new XAttribute("platform", platform),
                 new XAttribute("version", version));
+            if (!string.IsNullOrEmpty(myAgent)) pong.Add(new XAttribute("agent", myAgent));
             await link.SendAsync(new MessageFrame(pong.ToString()), ct);
         }
         else
@@ -390,6 +444,20 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
             subject: null, peer: from, detail: ex.Message, ok: false);
         Console.WriteLine("[slt serve] " + from + " 处理失败: " + ex.Message);
     }
+}
+
+// 从参数里剥掉 --agent / --code（身份握手用），剩下的仍是原位置参数
+static string[] StripIdentity(string[] args, out string? agent, out string? code)
+{
+    agent = null; code = null;
+    var kept = new List<string>();
+    for (var i = 0; i < args.Length; i++)
+    {
+        if (args[i] == "--agent" && i + 1 < args.Length) { agent = args[i + 1]; i++; continue; }
+        if (args[i] == "--code" && i + 1 < args.Length) { code = args[i + 1]; i++; continue; }
+        kept.Add(args[i]);
+    }
+    return kept.ToArray();
 }
 
 static int Usage()

@@ -61,6 +61,18 @@ public sealed class LinkStatusSnapshot
     /// <summary>接收目录。</summary>
     [XmlElement("ServingDest")]
     public string? ServingDest { get; set; }
+
+    /// <summary>
+    /// 本实例的 WB-AGENT 名称（serve 时用 --agent 设定）。
+    /// 空 = 没设过身份（旧行为：任何能连到端口的客户端都能连入）。
+    /// 同一台主机上跑多个 WB 实例时，靠它分清「你找的是哪一个实例」。
+    /// </summary>
+    [XmlElement("AgentName")]
+    public string? AgentName { get; set; }
+
+    /// <summary>本实例的配对码（serve 时用 --code 设定；没给就自动生成六位）。</summary>
+    [XmlElement("PairCode")]
+    public string? PairCode { get; set; }
 }
 
 /// <summary>只读的工作状况，给命令行汇报用。</summary>
@@ -176,7 +188,25 @@ public static class LinkStateStore
         s.ServingAt = null;
         s.ServingSince = null;
         s.ServingDest = null;
+        s.AgentName = null;
+        s.PairCode = null;
         Save(path, s);
+    }
+
+    /// <summary>写入本实例身份（serve 启动时调）。</summary>
+    public static void SetIdentity(string path, string agent, string code)
+    {
+        var s = Load(path);
+        s.AgentName = agent;
+        s.PairCode = code;
+        Save(path, s);
+    }
+
+    /// <summary>读本实例身份；没设过返回 (null, null)。</summary>
+    public static (string? Agent, string? Code) ReadIdentity(string path)
+    {
+        var s = Load(path);
+        return (s.AgentName, s.PairCode);
     }
 
     /// <summary>服务运行信息（只读，给窗口与 status 用）。</summary>

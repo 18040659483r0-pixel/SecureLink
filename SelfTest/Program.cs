@@ -267,6 +267,48 @@ else
     plistener.Stop();
 }
 
+Console.WriteLine();
+Console.WriteLine("=== 七、实例身份握手（WB-AGENT 名称 + 配对码）===");
+{
+    var helloOk = LinkHandshake.HelloFrame("wb-a", "123456");
+    var (ok1, _x) = LinkHandshake.Verify(helloOk, "wb-a", "123456");
+    Check("实例名与配对码都对 → 通过", ok1);
+    var (ok2, reason2) = LinkHandshake.Verify(LinkHandshake.HelloFrame("wb-b", "123456"), "wb-a", "123456");
+    Check("实例名不符被拒", !ok2 && (reason2 ?? "").Contains("AGENT_MISMATCH"));
+    var (ok3, reason3) = LinkHandshake.Verify(LinkHandshake.HelloFrame("wb-a", "000000"), "wb-a", "123456");
+    Check("配对码不符被拒", !ok3 && (reason3 ?? "").Contains("BAD_CODE"));
+
+    var hport = 19511;
+    var (hsrv, hcli, hlst) = await MakePairAsync(hport);
+    var hsrvTask = Task.Run(async () =>
+    {
+        var f = await hsrv.ReceiveAsync(TimeSpan.FromSeconds(5));
+        var x = XElement.Parse(f!.Text);
+        var (okx, reasonx) = LinkHandshake.Verify(x, "wb-a", "123456");
+        await hsrv.SendAsync(new MessageFrame((okx ? LinkHandshake.WelcomeFrame("wb-a") : LinkHandshake.DeniedFrame(reasonx!)).ToString()));
+    });
+    var welcomed = false;
+    try { await LinkHandshake.HelloAsync(hcli, "wb-a", "123456"); welcomed = true; }
+    catch { welcomed = false; }
+    await hsrvTask;
+    Check("握手通过：客户端收到 welcome", welcomed);
+    await hcli.CloseAsync(); await hsrv.CloseAsync(); hlst.Stop();
+
+    var hport2 = 19512;
+    var (hsrv2, hcli2, hlst2) = await MakePairAsync(hport2);
+    var hsrvTask2 = Task.Run(async () =>
+    {
+        var f = await hsrv2.ReceiveAsync(TimeSpan.FromSeconds(5));
+        await hsrv2.SendAsync(new MessageFrame(LinkHandshake.DeniedFrame("BAD_CODE: 配对码不对").ToString()));
+    });
+    var denied = false;
+    try { await LinkHandshake.HelloAsync(hcli2, "wb-a", "999999"); }
+    catch (LinkException ex) { denied = ex.Code == "DENIED"; }
+    await hsrvTask2;
+    Check("握手被拒：客户端收到 DENIED", denied);
+    await hcli2.CloseAsync(); await hsrv2.CloseAsync(); hlst2.Stop();
+}
+
 Directory.Delete(work, true);
 
 Console.WriteLine();

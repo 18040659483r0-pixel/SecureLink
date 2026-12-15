@@ -32,6 +32,7 @@ public sealed class LinkPeerRecord
     /// 2026-12-06 实测踩到：入站记成 127.0.0.1:64589 去探询，永远不可达。
     /// </summary>
     [XmlAttribute("direction")] public string Direction { get; set; } = "";
+    [XmlAttribute("agent")] public string Agent { get; set; } = "";
 }
 
 /// <summary>登记表落盘形状。集合成员用数组（序列化器不跑构造函数）。</summary>
