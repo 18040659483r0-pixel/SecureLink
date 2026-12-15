@@ -47,7 +47,7 @@ Windows では `dist\win-x64\slt.cmd`、引数は同じです。
 |---|---|
 | `src/` | チャネル抽象、平文実装、ファイル転送、バンドル転送 |
 | `Cli/` | `slt` コマンド |
-| `SelfTest/` | 19 項目のセルフチェック |
+| `SelfTest/` | 24 項目のセルフチェック |
 | `dist/osx-arm64/`、`dist/win-x64/` | ビルド済みバイナリと起動スクリプト |
 | `SKILL.md` | AI エージェント向けの使い方 |
 | `DESIGN.md` | なぜこう作ったか |
@@ -70,7 +70,7 @@ Windows では `dist\win-x64\slt.cmd`、引数は同じです。
 ```bash
 dotnet build src/SecureLink.csproj -c Debug
 dotnet build Cli/Cli.csproj -c Debug
-dotnet run --project SelfTest/SelfTest.csproj -c Debug   # PASS 19 · FAIL 0 を期待
+dotnet run --project SelfTest/SelfTest.csproj -c Debug   # PASS 24 · FAIL 0 を期待
 ```
 
 ## ダウンロード

@@ -47,7 +47,7 @@ Windows: use `dist\win-x64\slt.cmd` with the same arguments.
 |---|---|
 | `src/` | Channel abstraction, plaintext implementation, file transfer, bundle transfer |
 | `Cli/` | The `slt` command |
-| `SelfTest/` | 19 self-checks (transfer, checksum mismatch, path traversal, bundle incomplete, permissions) |
+| `SelfTest/` | 24 self-checks (transfer, checksum mismatch, path traversal, bundle incomplete, permissions) |
 | `dist/osx-arm64/`, `dist/win-x64/` | Prebuilt binaries with launcher scripts |
 | `SKILL.md` | Usage notes for an AI agent |
 | `DESIGN.md` | Why it is built this way |
@@ -70,7 +70,7 @@ Windows: use `dist\win-x64\slt.cmd` with the same arguments.
 ```bash
 dotnet build src/SecureLink.csproj -c Debug
 dotnet build Cli/Cli.csproj -c Debug
-dotnet run --project SelfTest/SelfTest.csproj -c Debug   # expect PASS 19 · FAIL 0
+dotnet run --project SelfTest/SelfTest.csproj -c Debug   # expect PASS 24 · FAIL 0
 ```
 
 ## Downloads

@@ -47,7 +47,7 @@ Windows 用 `dist\win-x64\slt.cmd`，参数一样。
 |---|---|
 | `src/` | 通道抽象、明文实现、文件传输、技能包传输 |
 | `Cli/` | `slt` 命令行 |
-| `SelfTest/` | 19 项自测（传输 / 校验不符 / 路径穿越 / 整包缺件 / 权限） |
+| `SelfTest/` | 24 项自测（传输 / 校验不符 / 路径穿越 / 整包缺件 / 权限） |
 | `dist/osx-arm64/`、`dist/win-x64/` | 预编译产物与启动脚本 |
 | `SKILL.md` | 给 AI agent 看的使用说明 |
 | `DESIGN.md` | 为什么这样造 |
@@ -70,7 +70,7 @@ Windows 用 `dist\win-x64\slt.cmd`，参数一样。
 ```bash
 dotnet build src/SecureLink.csproj -c Debug
 dotnet build Cli/Cli.csproj -c Debug
-dotnet run --project SelfTest/SelfTest.csproj -c Debug   # 应为 PASS 19 · FAIL 0
+dotnet run --project SelfTest/SelfTest.csproj -c Debug   # 应为 PASS 24 · FAIL 0
 ```
 
 ## 下载

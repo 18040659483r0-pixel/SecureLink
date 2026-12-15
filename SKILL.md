@@ -134,6 +134,17 @@ slt sendbundle <对端IP:端口> <目录> [包名] --agent wb-mac-1 --code 12345
 - 窗口（`slt ui`）与 `slt status` 现在会列出「**已知对端 N 个**」，逐个显示对端地址、实例名与最近成没成；
 - 被拒时会**直说原因**（如「被拒：实例名不符」），不再只说「对端回的不是 ack」。
 
+## 控制端自报姓名：`--as`（2026-12-16 新增 · v1.5.0）
+
+同一台电脑上跑两个控制端时（A 与 B 同处一室），机器名是同一个 —— 接收端会把它们认成同一个人。
+
+`slt send` / `slt sendbundle` 支持 `--as 名字`（需同时给 `--agent`，握手时才发出去）：握手把发起方名字带给对方，接收端记进事件（「发起方 X → 目标 Y」）。
+
+    slt send 127.0.0.1:8790 myfile.txt --as wb-a --agent wb-b --code 222222
+
+- 不填 `--as` = 旧行为（不带发起方名字）；
+- 名字只作记录与对账（写进事件），不改变配对码的判定。
+
 ## 常见错误码
 
 | 码 | 含义 | 怎么办 |
@@ -157,7 +168,7 @@ slt sendbundle <对端IP:端口> <目录> [包名] --agent wb-mac-1 --code 12345
 
 ## 版本
 
-**v1.0.1（beta）** —— 尚未定型，接口与错误码可能变。
+**v1.5.0（beta）** —— 尚未定型，接口与错误码可能变。
 
 版本号单一来源：`Cli/Cli.csproj` 的 `<Version>`；查当前版本：`slt.sh --version`。
 
@@ -192,7 +203,7 @@ dist\win-x64\slt.cmd send 192.168.1.10:8790 myfile.txt
 - `src/FileTransfer.cs` 文件传输
 - `src/SkillBundleTransfer.cs` 技能包传输
 - `Cli/` 命令行（`slt`）
-- `SelfTest/` 自测（16 项）
+- `SelfTest/` 自测（24 项）
 
 ## 同机多实例：默认「每个 WB 实例一个自己的 HOME」（2026-12-16 定）
 
