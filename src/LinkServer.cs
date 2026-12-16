@@ -20,6 +20,14 @@ public sealed class LinkServer
     private CancellationTokenSource? _cts;
     private TcpListener? _listener;
 
+    /// <summary>本机签名钥匙的位置：与状态文件同目录的 signing.key；SLT_SIGNING_KEY 可改。</summary>
+    public static string SigningKeyPathFor(string statePath)
+    {
+        var env = Environment.GetEnvironmentVariable("SLT_SIGNING_KEY");
+        if (!string.IsNullOrEmpty(env)) return env;
+        return Path.Combine(Path.GetDirectoryName(statePath) ?? ".", "signing.key");
+    }
+
     public LinkServer(string statePath)
     {
         _statePath = statePath;
@@ -98,7 +106,8 @@ public sealed class LinkServer
         var sp = _statePath;
         try
         {
-            await using var link = PlaintextLink.FromAccepted(accepted);
+            await using var link = await ServerLink.AcceptAsync(accepted, sp, ct);
+            if (link is null) return;
             var peek = await link.ReceiveAsync(TimeSpan.FromSeconds(120), ct);
             if (peek is null) return;
 
@@ -110,15 +119,22 @@ public sealed class LinkServer
             {
                 if (!string.IsNullOrEmpty(myAgent))
                 {
-                    var (ok, reason) = LinkHandshake.Verify(x, myAgent, myCode ?? "");
+                    // 带钥匙的校验：验签 + 「认过即放行」（trusted-keys.xml 与状态文件同目录）
+                    var (ok, reason, keyId) = LinkHandshake.VerifyKeyed(x, myAgent, myCode ?? "", TrustedKeys.PathForState(sp));
                     if (!ok)
                     {
                         await link.SendAsync(new MessageFrame(LinkHandshake.DeniedFrame(reason!).ToString()), ct);
                         EventStore.Append(_eventPath, EventKinds.TrustRejected, subject: "hello", peer: from, detail: reason!, ok: false);
                         return;
                     }
+                    if (!string.IsNullOrEmpty(keyId))
+                        EventStore.Append(_eventPath, EventKinds.TrustPaired, subject: "hello-key", peer: keyId!,
+                            detail: "按钥匙认人（记住的公钥）", ok: true);
                 }
-                await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "").ToString()), ct);
+                LocalSigningKey? myKey = null;
+                try { myKey = LocalSigningKey.LoadOrCreate(SigningKeyPathFor(sp)); } catch { }
+                await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "", myKey).ToString()), ct);
+                myKey?.Dispose();
                 peek = await link.ReceiveAsync(TimeSpan.FromSeconds(120), ct);
                 if (peek is null) return;
                 x = XElement.Parse(peek.Text);

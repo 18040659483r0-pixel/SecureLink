@@ -309,6 +309,112 @@ Console.WriteLine("=== 七、实例身份握手（WB-AGENT 名称 + 配对码）
     await hcli2.CloseAsync(); await hsrv2.CloseAsync(); hlst2.Stop();
 }
 
+
+Console.WriteLine();
+Console.WriteLine("=== 八、长期钥匙握手（签名身份：认过即放行）===");
+{
+    var kdir = Path.Combine(work, "keys"); Directory.CreateDirectory(kdir);
+    using var keyC = LocalSigningKey.LoadOrCreate(Path.Combine(kdir, "client.key"));
+    using var keyS = LocalSigningKey.LoadOrCreate(Path.Combine(kdir, "server.key"));
+    var trusted = Path.Combine(kdir, "trusted-keys.xml");
+
+    var hello = LinkHandshake.HelloFrame("wb-a", "123456", "mac", keyC);
+    var (ok1, _, kid1) = LinkHandshake.VerifyKeyed(hello, "wb-a", "123456", trusted);
+    Check("带钥匙握手：名字+配对码对 → 通过", ok1 && kid1 == keyC.KeyId);
+    Check("通过后这把钥匙被记住", TrustedKeys.Find(trusted, keyC.KeyId) is not null);
+
+    var renamed = LinkHandshake.HelloFrame("wb-renamed", "000000", "mac2", keyC);
+    var (ok2, _, _) = LinkHandshake.VerifyKeyed(renamed, "wb-a", "123456", trusted);
+    Check("换名换码：认过的钥匙照样放行", ok2);
+
+    var tampered = LinkHandshake.HelloFrame("wb-a", "123456", "mac", keyC);
+    tampered.SetAttributeValue("agent", "wb-evil");
+    var (ok3, reason3, _) = LinkHandshake.VerifyKeyed(tampered, "wb-a", "123456", trusted);
+    Check("篡改帧被拒（签名不符）", !ok3 && reason3!.StartsWith("BAD_SIGNATURE"));
+
+    using var keyX = LocalSigningKey.LoadOrCreate(Path.Combine(kdir, "evil.key"));
+    var evil = LinkHandshake.HelloFrame("wb-a", "999999", "evil", keyX);
+    var (ok4, _, _) = LinkHandshake.VerifyKeyed(evil, "wb-a", "123456", trusted);
+    Check("陌生钥匙 + 错码被拒", !ok4);
+
+    var (ok5, reason5, _) = LinkHandshake.VerifyKeyed(hello, "wb-a", "123456", trusted);
+    Check("同一帧重放被拒（nonce 重复）", !ok5 && reason5!.Contains("BAD_SIGNATURE"));
+
+    var welcome = LinkHandshake.WelcomeFrame("wb-a", keyS);
+    Check("welcome 带服务端签名与公钥", (string?)welcome.Attribute("keyid") == keyS.KeyId
+        && (string?)welcome.Element("pubkey") == keyS.PublicKeyPem);
+}
+
+
+Console.WriteLine();
+Console.WriteLine("=== 九、会话加密（ECDH + AES-GCM，首帧带签名）===");
+{
+    var edir = Path.Combine(work, "enc"); Directory.CreateDirectory(edir);
+    var est = Path.Combine(edir, "status.xml");
+
+    // 正例：加密通道往返
+    var el = new TcpListener(IPAddress.Loopback, 0); el.Start();
+    var eport = ((IPEndPoint)el.LocalEndpoint).Port;
+    var srvTask = Task.Run(async () =>
+    {
+        using var acc = await el.AcceptTcpClientAsync();
+        await using var link = await ServerLink.AcceptAsync(acc, est);
+        var f = await link!.ReceiveAsync(TimeSpan.FromSeconds(10));
+        await link.SendAsync(new MessageFrame("ECHO:" + f!.Text));
+    });
+    await using (var cl = await ServerLink.ConnectAsync("127.0.0.1:" + eport, est))
+    {
+        await cl.SendAsync(new MessageFrame("enc-hello-密文测试"));
+        var r = await cl.ReceiveAsync(TimeSpan.FromSeconds(10));
+        Check("加密通道往返一致", r?.Text == "ECHO:enc-hello-密文测试");
+    }
+    await srvTask; el.Stop();
+    Check("握手后已把对端钥匙记住", TrustedKeys.Load(TrustedKeys.PathForState(est)).Keys.Length >= 1);
+
+    // 线上第一帧确实是加密握手（不是明文）
+    var el2 = new TcpListener(IPAddress.Loopback, 0); el2.Start();
+    var eport2 = ((IPEndPoint)el2.LocalEndpoint).Port;
+    string? seen = null;
+    var snif = Task.Run(async () =>
+    {
+        using var acc = await el2.AcceptTcpClientAsync();
+        var raw = await EncryptedLink.ReadRawFrameAsync(acc, TimeSpan.FromSeconds(10));
+        seen = raw;
+    });
+    try { await using var c = await ServerLink.ConnectAsync("127.0.0.1:" + eport2, est); } catch { }
+    await snif; el2.Stop();
+    Check("线上第一帧是 ENC1HELLO（不是明文）", seen is not null && seen.StartsWith("ENC1HELLO"));
+
+    // 负例：假冒服务端（用别的钥匙签 welcome，却报自己的指纹）→ 客户端拒绝
+    var el3 = new TcpListener(IPAddress.Loopback, 0); el3.Start();
+    var eport3 = ((IPEndPoint)el3.LocalEndpoint).Port;
+    using var fakeKey = LocalSigningKey.LoadOrCreate(Path.Combine(edir, "fake.key"));
+    var rogueTask = Task.Run(async () =>
+    {
+        using var acc = await el3.AcceptTcpClientAsync();
+        await EncryptedLink.ReadRawFrameAsync(acc, TimeSpan.FromSeconds(10));
+        using var ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var eph = Convert.ToBase64String(ecdh.ExportSubjectPublicKeyInfo());
+        var se = fakeKey.Sign("e2e-welcome\n" + eph);
+        var w = new XElement("e2e",
+            new XElement("KeyId", "deadbeefdeadbeef"),   // 冒充的指纹
+            new XElement("PubKeyPem", fakeKey.PublicKeyPem),
+            new XElement("Eph", eph), new XElement("Nonce", se.Nonce),
+            new XElement("Ts", se.Timestamp), new XElement("Sig", se.SignatureBase64));
+        var bytes = Encoding.UTF8.GetBytes("ENC1WELCOME\n" + w.ToString(SaveOptions.DisableFormatting));
+        var st = acc.GetStream();
+        await st.WriteAsync(BitConverter.GetBytes(bytes.Length));
+        await st.WriteAsync(bytes);
+        await st.FlushAsync();
+        await Task.Delay(500);
+    });
+    var rejected = false;
+    try { await using var c = await ServerLink.ConnectAsync("127.0.0.1:" + eport3, est); }
+    catch (LinkException) { rejected = true; }
+    await rogueTask; el3.Stop();
+    Check("假冒服务端（指纹与公钥不符/签名不对）被拒", rejected);
+}
+
 Directory.Delete(work, true);
 
 Console.WriteLine();

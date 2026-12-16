@@ -121,10 +121,9 @@ try
             var peer0 = rest[0];
             try
             {
-                await using var link = new PlaintextLink();
-                await link.ConnectAsync(peer0);
+                await using var link = await ServerLink.ConnectAsync(peer0, statePath);
                 if (wantAgent0 is not null)
-                    await LinkHandshake.HelloAsync(link, wantAgent0, wantCode0 ?? "", AsInitiator(rest));
+                    await HelloWithKey(link, statePath, wantAgent0, wantCode0 ?? "", AsInitiator(rest));
                 var t = new FileTransfer(link);
                 var r = await t.SendFileAsync(rest[1]);
                 LinkStateStore.RecordOk(statePath, peer0, "file", r.Name, r.Bytes, sending: true);
@@ -154,10 +153,9 @@ try
             var bundleName = rest.Length > 2 ? rest[2] : null;
             try
             {
-                await using var link = new PlaintextLink();
-                await link.ConnectAsync(peer1);
+                await using var link = await ServerLink.ConnectAsync(peer1, statePath);
                 if (wantAgent1 is not null)
-                    await LinkHandshake.HelloAsync(link, wantAgent1, wantCode1 ?? "", AsInitiator(rest));
+                    await HelloWithKey(link, statePath, wantAgent1, wantCode1 ?? "", AsInitiator(rest));
                 var t = new SkillBundleTransfer(link);
                 var r = await t.SendBundleAsync(rest[1], bundleName);
                 LinkStateStore.RecordOk(statePath, peer1, "bundle", r.Name, r.Bytes, sending: true);
@@ -299,8 +297,7 @@ try
                     Console.Write("  探测 " + p.Endpoint + " ... ");
                     try
                     {
-                        await using var pl = new PlaintextLink();
-                        await pl.ConnectAsync(p.Endpoint);
+                        await using var pl = await ServerLink.ConnectAsync(p.Endpoint, statePath);
                         var pingFrame = new XElement("transfer", new XAttribute("kind", "ping"));
                         await pl.SendAsync(new MessageFrame(pingFrame.ToString()));
                         var rep = await pl.ReceiveAsync(TimeSpan.FromSeconds(5));
@@ -368,7 +365,8 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
     var sp = LinkStateStore.DefaultPath();
     try
     {
-        await using var link = PlaintextLink.FromAccepted(accepted);
+        await using var link = await ServerLink.AcceptAsync(accepted, sp, ct);
+        if (link is null) { Console.WriteLine("[slt serve] " + from + " 未发数据就断了"); return; }
         var peek = await link.ReceiveAsync(TimeSpan.FromSeconds(120), ct);
         if (peek is null) { Console.WriteLine("[slt serve] " + from + " 未发数据就断了"); return; }
 
@@ -381,7 +379,9 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
         {
             if (!string.IsNullOrEmpty(myAgent))
             {
-                var (ok, reason) = LinkHandshake.Verify(x, myAgent, myCode ?? "");
+                // 带钥匙的校验：验签 + 「认过即放行」（与窗口版一致）
+                var (ok, reason, keyId) = LinkHandshake.VerifyKeyed(x, myAgent, myCode ?? "",
+                    TrustedKeys.PathForState(sp));
                 if (!ok)
                 {
                     await link.SendAsync(new MessageFrame(LinkHandshake.DeniedFrame(reason!).ToString()), ct);
@@ -390,8 +390,14 @@ static async Task HandleOneAsync(TcpClient accepted, string dest, CancellationTo
                     Console.WriteLine("[slt serve] 拒 " + from + "：" + reason);
                     return;
                 }
+                if (!string.IsNullOrEmpty(keyId))
+                    EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.TrustPaired,
+                        subject: "hello-key", peer: keyId!, detail: "按钥匙认人（记住的公钥）", ok: true);
             }
-            await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "").ToString()), ct);
+            LocalSigningKey? myKey = null;
+            try { myKey = LocalSigningKey.LoadOrCreate(LinkServer.SigningKeyPathFor(sp)); } catch { }
+            await link.SendAsync(new MessageFrame(LinkHandshake.WelcomeFrame(myAgent ?? "", myKey).ToString()), ct);
+            myKey?.Dispose();
             var asName = (string?)x.Attribute("as");
             if (!string.IsNullOrEmpty(asName))
                 EventStore.Append(EventStore.DefaultPathFor(sp), EventKinds.TrustPaired,
@@ -511,4 +517,12 @@ static int Usage()
     Console.WriteLine();
     Console.WriteLine("安全约定: 接收先写 .part，校验通过才改名；校验不符即删；路径穿越即拒。");
     return 0;
+}
+
+
+/// <summary>带本机长期钥匙的 hello：交了钥匙，对端认一次就记住；以后换网/改名照样认得。</summary>
+static async Task HelloWithKey(ILink link, string statePath, string agent, string code, string? initiator)
+{
+    using var key = LocalSigningKey.LoadOrCreate(LinkServer.SigningKeyPathFor(statePath));
+    await LinkHandshake.HelloAsync(link, agent, code, initiator, default, key, TrustedKeys.PathForState(statePath));
 }

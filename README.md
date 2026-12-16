@@ -4,7 +4,7 @@
 
 [中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-> **Status: v1.5.1 (beta)** — the API and error codes may still change.
+> **Status: v1.7.0 (beta)** — the API and error codes may still change.
 
 ## What it is
 
@@ -70,7 +70,7 @@ Windows: use `dist\win-x64\slt.cmd` with the same arguments.
 ```bash
 dotnet build src/SecureLink.csproj -c Debug
 dotnet build Cli/Cli.csproj -c Debug
-dotnet run --project SelfTest/SelfTest.csproj -c Debug   # expect PASS 24 · FAIL 0
+dotnet run --project SelfTest/SelfTest.csproj -c Debug   # expect PASS 35 · FAIL 0
 ```
 
 ## Downloads

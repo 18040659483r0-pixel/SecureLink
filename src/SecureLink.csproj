@@ -6,8 +6,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>SecureLink</RootNamespace>
     <AssemblyName>SecureLink</AssemblyName>
-    <Version>1.5.1</Version>
-    <AssemblyVersion>1.5.1.0</AssemblyVersion>
-    <FileVersion>1.5.1.0</FileVersion>
+    <Version>1.7.0</Version>
+    <AssemblyVersion>1.7.0.0</AssemblyVersion>
+    <FileVersion>1.7.0.0</FileVersion>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CryptoAuth.RsaSha256/CryptoAuth.RsaSha256.csproj" />
+  </ItemGroup>
 </Project>

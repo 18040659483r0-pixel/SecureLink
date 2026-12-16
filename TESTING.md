@@ -9,7 +9,7 @@ cd software-company/e_skill/SecureLink
 dotnet run --project SelfTest/SelfTest.csproj -c Release
 ```
 
-判据：末尾 --- PASS 24 · FAIL 0 ---
+判据：末尾 --- PASS 35 · FAIL 0 ---
 
 覆盖：单文件传输、校验不符拒收（清掉半份）、路径穿越拒收、技能包整体传输与少件拒收、权限不传递、实例身份握手（welcome / DENIED）。
 
