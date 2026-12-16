@@ -4,7 +4,7 @@
 
 [中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-> **Status: v1.5.0 (beta)** — the API and error codes may still change.
+> **Status: v1.5.1 (beta)** — the API and error codes may still change.
 
 ## What it is
 

@@ -168,7 +168,9 @@ slt sendbundle <对端IP:端口> <目录> [包名] --agent wb-mac-1 --code 12345
 
 ## 版本
 
-**v1.5.0（beta）** —— 尚未定型，接口与错误码可能变。
+**v1.5.1（beta）** —— 尚未定型，接口与错误码可能变。
+
+v1.5.1 变更（2026-12-16）：同机多实例一节改为配合新版 WB（1.3.3.00+）端点口径 —— 端点归 RemoteToolFace 按实例名建在 `<实例配置目录>/state/remote-tool/face-<实例名>.sock`，不再用「每实例一个 HOME」；`slt` 自身的 8790 服务与 `~/.securelink/` 状态不变。并用两套环境四角色隔离实测复核（A→C、B→D 文件逐字一致；错配对码 BAD_CODE、错实例名 AGENT_MISMATCH 被拒）。
 
 版本号单一来源：`Cli/Cli.csproj` 的 `<Version>`；查当前版本：`slt.sh --version`。
 
@@ -205,17 +207,19 @@ dist\win-x64\slt.cmd send 192.168.1.10:8790 myfile.txt
 - `Cli/` 命令行（`slt`）
 - `SelfTest/` 自测（24 项）
 
-## 同机多实例：默认「每个 WB 实例一个自己的 HOME」（2026-12-16 定）
+## 同机多实例：端点按实例名分家（2026-12-16 改定 · 配合 WB v1.3.3.00+）
 
-**默认规则：同一台电脑上同时开多个 WB 实例（各自进受控模式）时，每个实例必须有自己的 `HOME`。**
+**旧办法（每个 WB 实例一个自己的 `HOME`）已作废** —— Windows 上 .NET 不认改过的 `HOME` / `USERPROFILE`，两个实例仍共用同一个端点。
 
-为什么：运行时的远程工具面端点路径是按 `HOME` 拼的 —— `$HOME/.agentruntime/remote-tool/face.sock`。
-同一个 HOME 的两个实例会撞在同一个 socket 上（第二个起不来 / 可能顶掉前一个）。
-**不需要改 WB 本体** —— 受控模式不认「谁在控制我」；「谁控制谁」全在 skill 侧的名册里。
+**新版 WB 的做法**（RemoteToolFace 的端点，SecureLink 自身不建端点）：
+- 进入受控模式时带实例名：`remote_control_mode{state:on,instance:<实例名>}`；
+- 端点建在该实例自己的状态目录：`<实例配置目录>/state/remote-tool/face-<实例名>.sock`；
+- 不给 instance ⇒ 工具报错、不进受控；退出受控 ⇒ 端点当场停掉、文件删除；
+- 启动参数 `--instance` / 环境变量 `WB_INSTANCE` 已撤，别用。
 
-**标准做法**
-1. 启动每个实例时给它自己的 HOME：`HOME=~/.wb-001 …`
-2. 把端点登记进名册（**显式给路径**）：
-   `rtf attach wb-001 ~/.wb-001/.agentruntime/remote-tool/face.sock`
-3. 调用时指定目标：`rtf call <对端IP:端口> read path /etc/hosts --instance wb-001`
-4. 看名册：`rtf instances` —— 每个名字应指向**不同**的 socket 路径。
+**SecureLink 这边要做的**：只是「谁控制谁」在 skill 侧的名册里 ——
+1. 把每个实例的端点登记进名册（用 RemoteToolFace 的 `rtf attach`，按名字自动找或给实例配置目录）；
+2. 调用时 `--instance <实例名>` 指定目标；
+3. `rtf instances` 看名册，每个名字应指向**不同**的 socket 路径。
+
+`slt` 自己的服务（8790）与状态（`~/.securelink/`）不按实例分家，仍是一份。
