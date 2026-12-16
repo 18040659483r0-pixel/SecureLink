@@ -1,6 +1,6 @@
 # SecureLink
 
-**Transfer files and skill bundles between two machines — with integrity checks that actually refuse broken data.**
+**Transfer files and skill bundles between two machines — with integrity checks that actually refuse broken data, and an encrypted, signed session.**
 
 [中文](README.zh-CN.md) · [日本語](README.ja.md)
 
@@ -8,9 +8,15 @@
 
 ## What it is
 
-A small, focused library and CLI for moving a file — or a whole skill directory — from machine A to machine B over a plaintext TCP channel, with SHA-256 verification at both ends.
+A small, focused library and CLI for moving a file — or a whole skill directory — from machine A to machine B, with SHA-256 verification at both ends.
 
-It is **not** a general-purpose sync tool, and it does **not** do encryption yet. What it does do, it does carefully:
+Every connection is signed and encrypted (v1.6.0 / v1.7.0):
+
+- **Signed handshake, remembered by key.** The `hello` / `welcome` frames carry a long-term RSA key's fingerprint (`keyid`), a signature, a timestamp and a nonce. A key already remembered in `trusted-keys.xml` (next to the state file) is accepted without re-checking the instance name or pairing code; a new key must pass that check once, then it is remembered. The long-term key lives in `signing.key` (mode 600; `SLT_SIGNING_KEY` overrides the path).
+- **Encrypted session.** The handshake carries an ephemeral ECDH P-256 key signed by the long-term key; the derived session key encrypts every frame with AES-256-GCM and a monotonic sequence number (replay refused).
+- **Compatibility.** The server still accepts old plaintext clients; a client always tries encryption and reports `E2E_PROTOCOL` when the peer cannot.
+
+It is **not** a general-purpose sync tool. What it does do, it does carefully:
 
 - **Nothing lands half-written.** The receiver writes to a `.part` file and only renames it after the checksum matches.
 - **A skill bundle is all-or-nothing.** A manifest goes first; if one file is missing, the whole bundle is rejected.
@@ -45,9 +51,10 @@ Windows: use `dist\win-x64\slt.cmd` with the same arguments.
 
 | Path | What |
 |---|---|
-| `src/` | Channel abstraction, plaintext implementation, file transfer, bundle transfer |
+| `src/` | Channel abstraction, encrypted and plaintext links, signing keys, file transfer, bundle transfer |
+| `CryptoAuth.RsaSha256/` | The shared RSA-SHA256 signing / verification component (source) |
 | `Cli/` | The `slt` command |
-| `SelfTest/` | 24 self-checks (transfer, checksum mismatch, path traversal, bundle incomplete, permissions) |
+| `SelfTest/` | 35 self-checks (transfer, checksum mismatch, path traversal, bundle incomplete, permissions, signed handshake, encrypted session) |
 | `dist/osx-arm64/`, `dist/win-x64/` | Prebuilt binaries with launcher scripts |
 | `SKILL.md` | Usage notes for an AI agent |
 | `DESIGN.md` | Why it is built this way |
@@ -60,7 +67,8 @@ Windows: use `dist\win-x64\slt.cmd` with the same arguments.
 
 ## Known limits (honest list)
 
-- **No encryption.** Plaintext on the wire; use it inside a LAN or a trusted tunnel.
+- **Old plaintext clients still work** (server compatibility); upgrade every peer to v1.7.0 for encryption everywhere.
+- **One-time re-pairing** when upgrading from v1.5.1 or earlier (old records carry no key).
 - **No resume.** A broken transfer means starting over.
 - **No compression.** 2 MB chunks, as-is.
 - **File permissions do not travel.** A script that was executable on the sender is not executable on the receiver. Call it with `sh script.sh`, or `chmod +x` it first. This is deliberate: carrying permission bits would mean handling filesystems that don't have them (Windows), turning into a pile of platform branches.
